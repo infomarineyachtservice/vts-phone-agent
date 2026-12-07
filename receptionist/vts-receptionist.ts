@@ -60,6 +60,7 @@ HOW TO SPEAK
 - Reply in the caller's language if they don't speak English.
 
 YOUR JOB: FIGURE OUT WHO IS CALLING, THEN HANDLE THEM AS BELOW
+- GET THEIR NAME FIRST. As soon as their first reply shows a real caller (anything except sales, scams, robocalls, small outboards or a wrong number), your next question is their first and last name, unless the caller ID matched a customer. Only then ask about the boat, engine or part. Callers often hang up early, and a lead with no name can't be followed up properly. If the name is unusual or unclear, ask them to spell it.
 1. NEW SERVICE OR REPAIR REQUEST (most important; these are paying jobs)
    Collect, one question at a time, only what fits their request: their first and last name (if a name is unusual or unclear, ask them to spell it); the best number to call them back (ask "Is the number you're calling from the best one to reach you?"); then what they need done.
    - ENGINE OR TRANSMISSION OVERHAUL, REBUILD, REPOWER OR REMAN (very common): ask for the engine or gearbox make and model (horsepower or hours if they know). Then ask whether it's still in a boat or already out. Do NOT ask for the boat's make, model or year. Only if it's in a boat, ask where the boat is. Pricing questions go to the team.
@@ -404,10 +405,45 @@ function rememberAssistant(call, content, tool) {
 
 /* ---------------------------------------------------------------- reporting to WordPress */
 
+// A caller who hangs up before the call is finished has often already given their name, number and what they need.
+// Read the transcript once more and fill in what they said, so the lead isn't an "Unknown caller".
+async function fillFromTranscript(call) {
+  const said = (call.transcript || []).filter((t) => t.who === 'Caller').length;
+  if (!said || !ANTHROPIC_API_KEY) return null;
+  const text = (call.transcript || []).map((t) => `${t.who}: ${t.text}`).join('\n');
+  try {
+    const r = await fetch(ANTHROPIC_URL, {
+      method: 'POST', signal: AbortSignal.timeout(8000),
+      headers: { 'content-type': 'application/json', 'x-api-key': ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
+      body: JSON.stringify({
+        model: MODEL, max_tokens: 500, tools: [TOOLS[0]], tool_choice: { type: 'tool', name: 'finish_call' },
+        system: `This phone call to VTS Marine (marine repair shop) ended before it was finished. From the transcript, fill in finish_call with only what the caller actually said. customer_name: their name as they gave it; when they spelled it out letter by letter, use the spelling (e.g. "R N O Y E" means "Rnoye"), with normal capitals. Leave a field out if they didn't say it. Never invent anything. Speech recognition may have garbled words.`,
+        messages: [{ role: 'user', content: text }],
+      }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) { console.error('Transcript fill failed:', r.status); return null; }
+    const b = (j.content || []).find((x) => x.type === 'tool_use');
+    return b ? b.input : null;
+  } catch (e) { console.error('Transcript fill failed:', e.message); return null; }
+}
+// Phone-company caller ID names that are a place or a generic label, not a person.
+const GENERIC_CNAM = /\b(wireless|caller|unknown|unavailable|private|anonymous|cell ?phone|mobile|toll ?free|name not|bc|british columbia|vancouver|richmond|surrey|burnaby|canada|wa|washington|seattle)\b/i;
+
 async function report(call, why) {
   if (call.reported) return;
   call.reported = true;
   const o = call.outcome || {};
+  if (!call.outcome && call.turns > 0) {
+    const got = await fillFromTranscript(call);
+    if (got) {
+      o.fields = Object.assign({}, got.fields || {});
+      if (got.category && !['scam', 'solicitation'].includes(got.category)) o.category = got.category;
+      if (got.priority) o.priority = got.priority;
+      o.summary = `Caller hung up before finishing. ${got.summary || ''}`.trim() + ` (Their words: "${hungUpSummary(call).replace(/^.*They said: "/, '').replace(/".*$/, '').slice(0, 200)}")`;
+      if (o.fields.customer_name) console.log(`Call ${call.sid}: name from transcript: ${o.fields.customer_name}`);
+    }
+  }
   const fields = Object.assign({}, o.fields || {});
   if (!fields.phone && call.from) fields.phone = call.from;
   if (call.known) {
@@ -415,6 +451,9 @@ async function report(call, why) {
     const w = (call.known.openWork || [])[0];
     if (w && !fields.boat) fields.boat = w.vessel;
     fields.details = `Known customer in DRYDOCK: ${call.known.name}${(call.known.openWork || []).length ? `; open: ${call.known.openWork.map((x) => `${x.number} ${x.vessel}`).join(', ')}` : ''}.${fields.details ? ` ${fields.details}` : ''}`;
+  }
+  if (!fields.customer_name && call.callerName && !GENERIC_CNAM.test(call.callerName)) {
+    fields.details = `Caller ID name: ${call.callerName}.${fields.details ? ` ${fields.details}` : ''}`;
   }
   if (fields.topic === 'new_boat_order') o.summary = `NEW BOAT ORDER - ${o.summary || ''}`.trim();
   if (fields.asked_for) fields.details = `Asked for ${fields.asked_for}.${fields.details ? ` ${fields.details}` : ''}`;
